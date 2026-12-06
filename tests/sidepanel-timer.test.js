@@ -7,7 +7,17 @@ import * as ui from '../shared/ui.js';
 import * as format from '../shared/format.js';
 import * as timer from '../shared/timer.js';
 
+const queues = new WeakMap();
 function createSidepanelContext(api = {}, storage = {}) {
+  if (!queues.has(storage)) queues.set(storage, new Map());
+  const locks = {
+    request(key, work) {
+      const queue = queues.get(storage);
+      const result = (queue.get(key) ?? Promise.resolve()).then(work);
+      queue.set(key, result.catch(() => {}));
+      return result;
+    }
+  };
   const elements = new Map();
   const get = id => {
     if (!elements.has(id)) {
@@ -65,6 +75,7 @@ function createSidepanelContext(api = {}, storage = {}) {
     clearInterval: () => {},
     console: { error() {}, log() {}, warn() {} },
     chrome: mockChrome,
+    navigator: { locks },
     AprovadoApi: {
       checkAuth: async () => ({ isAuthenticated: true }),
       createActivity: async (act) => ({ Id: 9999, ...act }),
@@ -114,7 +125,7 @@ describe('Sidepanel Timer integration', () => {
     const sp = createSidepanelContext();
     await renderAccount(sp, account(1));
     sp.get('timer-select-materia').value = '';
-    sp.get('btn-timer-start').dispatch('click');
+    await sp.get('btn-timer-start').dispatch('click');
     assert.equal(sp.get('timer-feedback').textContent, 'Selecione uma matéria antes de iniciar.');
     assert.equal(sp.get('timer-feedback').classList.contains('error'), true);
   });
@@ -123,7 +134,7 @@ describe('Sidepanel Timer integration', () => {
     const sp = createSidepanelContext();
     await renderAccount(sp, account(1));
     sp.get('timer-select-materia').value = '10';
-    sp.get('btn-timer-start').dispatch('click');
+    await sp.get('btn-timer-start').dispatch('click');
 
     assert.equal(sp.get('timer-status-badge').textContent, 'Em andamento');
     assert.equal(sp.get('btn-timer-start').classList.contains('hidden'), true);
@@ -140,14 +151,14 @@ describe('Sidepanel Timer integration', () => {
     const sp = createSidepanelContext();
     await renderAccount(sp, account(1));
     sp.get('timer-select-materia').value = '10';
-    sp.get('btn-timer-start').dispatch('click');
-    sp.get('btn-timer-pause').dispatch('click');
+    await sp.get('btn-timer-start').dispatch('click');
+    await sp.get('btn-timer-pause').dispatch('click');
 
     assert.equal(sp.get('timer-status-badge').textContent, 'Pausado');
     assert.equal(sp.get('btn-timer-resume').classList.contains('hidden'), false);
     assert.equal(sp.get('btn-timer-save').classList.contains('hidden'), false);
 
-    sp.get('btn-timer-resume').dispatch('click');
+    await sp.get('btn-timer-resume').dispatch('click');
     assert.equal(sp.get('timer-status-badge').textContent, 'Em andamento');
     assert.equal(sp.get('btn-timer-resume').classList.contains('hidden'), true);
   });
@@ -163,11 +174,11 @@ describe('Sidepanel Timer integration', () => {
 
     await renderAccount(sp, account(1));
     sp.get('timer-select-materia').value = '10';
-    sp.get('btn-timer-start').dispatch('click');
-    sp.get('btn-timer-pause').dispatch('click');
+    await sp.get('btn-timer-start').dispatch('click');
+    await sp.get('btn-timer-pause').dispatch('click');
 
     // Simula tempo decorrido
-    sp.run(`activeTimerState.accumulatedMs = 3600000; updateTimerDisplay();`);
+    await setElapsed(sp, 3600000);
     assert.equal(sp.get('timer-display').textContent, '01:00:00');
 
     await sp.get('btn-timer-save').dispatch('click');
@@ -184,17 +195,22 @@ const subject = { Id: 10, Nome: 'Direito', Conteudos: [{ Id: 21, Nome: 'Direitos
 const account = (id, materias = [subject]) => ({ user: { Id: id }, materias, atividades: [] });
 const click = (sp, button) => sp.get('btn-timer-' + button).dispatch('click');
 
-function select(sp, content = '') {
+async function select(sp, content = '') {
   sp.get('timer-select-materia').value = '10';
-  sp.get('timer-select-materia').dispatch('change');
+  await sp.get('timer-select-materia').dispatch('change');
   sp.get('timer-select-conteudo').value = content;
-  sp.get('timer-select-conteudo').dispatch('change');
+  await sp.get('timer-select-conteudo').dispatch('change');
 }
 
-function pauseAfterAStudySession(sp) {
-  click(sp, 'start');
-  click(sp, 'pause');
-  sp.run('activeTimerState.accumulatedMs = 62000; updateTimerDisplay(); persistTimerState()');
+async function setElapsed(sp, ms) {
+  await sp.run(`activeTimerState.accumulatedMs = ${ms}; updateTimerDisplay();
+    chrome.storage.local.set({ [getTimerStorageKey(activeTimerState.ownerId)]: activeTimerState })`);
+}
+
+async function pauseAfterAStudySession(sp) {
+  await click(sp, 'start');
+  await click(sp, 'pause');
+  await setElapsed(sp, 62000);
 }
 
 async function renderAccount(sp, data) {
@@ -208,16 +224,16 @@ describe('regressões do cronômetro da PR #27', () => {
     const storage = {};
     const original = createSidepanelContext({}, storage);
     await renderAccount(original, account(1));
-    select(original, '21');
-    pauseAfterAStudySession(original);
+    await select(original, '21');
+    await pauseAfterAStudySession(original);
 
     const panel = createSidepanelContext({}, storage);
     await renderAccount(panel, account(2, [{ Id: 10, Nome: 'Matéria da conta B' }]));
     assert.equal(panel.get('timer-status-badge').textContent, 'Parado');
     assert.equal(panel.get('timer-display').textContent, '00:00:00');
     assert.equal(panel.get('timer-select-materia').value, '');
-    select(panel);
-    click(panel, 'start');
+    await select(panel);
+    await click(panel, 'start');
 
     const reopened = createSidepanelContext({}, storage);
     await renderAccount(reopened, account('1'));
@@ -259,8 +275,8 @@ describe('regressões do cronômetro da PR #27', () => {
       }
     }, storage);
     await renderAccount(panel, account(1));
-    select(panel, '21');
-    pauseAfterAStudySession(panel);
+    await select(panel, '21');
+    await pauseAfterAStudySession(panel);
     await click(panel, 'save');
 
     assert.equal(senderOwner, '1');
@@ -286,16 +302,16 @@ describe('regressões do cronômetro da PR #27', () => {
       createActivity: async activity => { saved = activity; }
     });
     await renderAccount(panel, account(1));
-    select(panel, '21');
-    pauseAfterAStudySession(panel);
+    await select(panel, '21');
+    await pauseAfterAStudySession(panel);
     panel.get('timer-input-anotacoes').value = 'Anotação da sessão descartada';
-    click(panel, 'discard');
+    await click(panel, 'discard');
 
     assert.equal(panel.get('timer-select-materia').value, '');
     assert.equal(panel.get('timer-select-conteudo').value, '');
     assert.equal(panel.get('timer-input-anotacoes').value, '');
-    select(panel, '21');
-    pauseAfterAStudySession(panel);
+    await select(panel, '21');
+    await pauseAfterAStudySession(panel);
     await click(panel, 'save');
     assert.equal(saved.Conteudo.Id, 21);
     assert.equal(saved.Anotacoes, '');
@@ -311,17 +327,18 @@ describe('regressões do cronômetro da PR #27', () => {
       }
     });
     await renderAccount(panel, account(1));
-    select(panel, '21');
-    pauseAfterAStudySession(panel);
+    await select(panel, '21');
+    await pauseAfterAStudySession(panel);
 
     const saving = click(panel, 'save');
     for (const id of ['btn-timer-resume', 'btn-timer-discard', 'btn-timer-save', 'timer-input-anotacoes']) {
       assert.equal(panel.get(id).disabled, true, id);
     }
     click(panel, 'resume');
-    click(panel, 'discard');
-    click(panel, 'start');
+    await click(panel, 'discard');
+    await click(panel, 'start');
     await click(panel, 'save');
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(submissions.length, 1);
     assert.equal(panel.get('timer-status-badge').textContent, 'Pausado');
     assert.equal(panel.get('timer-display').textContent, '00:01:02');
@@ -338,9 +355,10 @@ describe('regressões do cronômetro da PR #27', () => {
       createActivity: async () => { throw new Error('Falha de conexão'); }
     });
     await renderAccount(panel, account(1));
-    select(panel, '21');
-    pauseAfterAStudySession(panel);
+    await select(panel, '21');
+    await pauseAfterAStudySession(panel);
     panel.get('timer-input-anotacoes').value = 'Rascunho';
+    await panel.get('timer-input-anotacoes').dispatch('input');
 
     await click(panel, 'save');
     assert.equal(panel.get('timer-status-badge').textContent, 'Pausado');
@@ -348,5 +366,74 @@ describe('regressões do cronômetro da PR #27', () => {
     assert.equal(panel.get('timer-input-anotacoes').value, 'Rascunho');
     assert.equal(panel.get('btn-timer-resume').disabled, false);
     assert.equal(panel.get('btn-timer-discard').disabled, false);
+  });
+});
+
+describe('sessão compartilhada', () => {
+  it('restaura detalhes, inclusive zero, e os envia sem perdas ao reabrir', async () => {
+    const storage = {};
+    const a = createSidepanelContext({}, storage);
+    await renderAccount(a, account(1));
+    await select(a, '21');
+    await pauseAfterAStudySession(a);
+    const values = [
+      ['timer-select-tipo', 'Exercicios', 'change'],
+      ['timer-input-questoes', '12', 'input'],
+      ['timer-input-acertos', '0', 'input'],
+      ['timer-input-anotacoes', 'Revisar amanhã', 'input']
+    ];
+    await Promise.all(values.map(([id, value, event]) => {
+      a.get(id).value = value;
+      return a.get(id).dispatch(event);
+    }));
+
+    let payload;
+    const b = createSidepanelContext({ createActivity: async act => { payload = act; } }, storage);
+    await renderAccount(b, account(1));
+    for (const [id, value] of values) assert.equal(b.get(id).value, value);
+    await click(b, 'save');
+    assert.equal(payload.TipoEstudo, 'Exercicios');
+    assert.equal(payload.ExercicioQuantidade, 12);
+    assert.equal(payload.ExercicioAcerto, 0);
+    assert.equal(payload.Anotacoes, 'Revisar amanhã');
+  });
+
+  it('lê a sessão da outra janela ao sincronizar com a mesma conta', async () => {
+    const storage = {};
+    const a = createSidepanelContext({}, storage);
+    const b = createSidepanelContext({ fetchCompleteSnapshot: async () => account(1) }, storage);
+    await renderAccount(a, account(1));
+    await renderAccount(b, account(1));
+    await select(a, '21');
+    await pauseAfterAStudySession(a);
+    await b.get('btn-sync').dispatch('click');
+    assert.equal(b.get('timer-display').textContent, '00:01:02');
+    assert.equal(b.get('timer-select-conteudo').value, '21');
+  });
+
+  it('não faz dois envios se duas janelas salvam a mesma sessão', async () => {
+    const storage = {};
+    let finish;
+    let calls = 0;
+    const api = {
+      createActivity() {
+        calls++;
+        return new Promise(resolve => { finish = resolve; });
+      }
+    };
+    const a = createSidepanelContext(api, storage);
+    const b = createSidepanelContext(api, storage);
+    await renderAccount(a, account(1));
+    await select(a, '21');
+    await pauseAfterAStudySession(a);
+    await renderAccount(b, account(1));
+    const first = click(a, 'save');
+    const second = click(b, 'save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 1);
+    finish();
+    await Promise.all([first, second]);
+    assert.equal(calls, 1);
+    assert.equal(b.get('timer-status-badge').textContent, 'Parado');
   });
 });

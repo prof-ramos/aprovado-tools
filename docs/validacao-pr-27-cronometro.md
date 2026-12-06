@@ -35,3 +35,28 @@ O Chromium 156 local saiu antes de carregar o perfil isolado com `socket() faile
 A confirmação de identidade e o envio são duas requisições. A extensão barra divergências detectadas antes do envio. Uma garantia atômica contra uma troca de cookie entre as requisições depende de suporte do servidor. O bloqueio dos controles vale para o painel que iniciou o salvamento.
 
 A aba de inspeção foi fechada e as cópias temporárias de reprodução foram removidas. O checkout com as correções e o ZIP local foram preservados para revisão.
+
+## Complemento: persistência de campos e concorrência entre painéis
+
+- Fonte: branch `feat/cronometro-estudos`, parent Git `e3282705`, validação em
+  06/12/2026 UTC. Nenhuma conta, credencial ou API real foi usada.
+- A resposta ao salvar usa o estado mais recente no armazenamento por conta.
+  Uma operação de cada vez por conta usa Web Locks; uma segunda janela confere
+  a sessão no mesmo lock antes de agir. Alterações recebidas do armazenamento
+  e o botão Sincronizar releem o estado. Tipo de estudo, acertos, questões e
+  anotações sobrevivem ao fechamento enquanto a sessão permanece salva.
+- RED/GREEN: as três regressões de reabertura (incluindo zero acertos), atualização
+  via Sincronizar e salvamento concorrente falharam na base e passaram na correção.
+  Os testes simulam DOM, Web Locks e armazenamento e executam o script do painel.
+- Automatizado: `TZ=UTC npm test` e `TZ=America/Sao_Paulo npm test`,
+  320 testes em cada fuso. `npm run check:docs`, `git diff --check`,
+  `npm run build:zip` e teste de integridade com `unzip -t` aprovados;
+  o pacote inclui o cronômetro e não contém testes, docs, fixtures ou o backup
+  experimental.
+- Navegador: tentativa de carregar a extensão em Chromium isolado com Playwright
+  e rotas sintéticas bloqueada antes de inicializar: o executável apontado pelo
+  lançador Chromium não existe no ambiente. Não houve teste do painel nativo,
+  captura ou console do navegador. Nenhuma aba ou perfil pessoal foi aberto.
+- Escopo: a exclusão mútua cobre painéis da mesma extensão e perfil no navegador;
+  não há promessa de idempotência em dispositivos diferentes ou em respostas
+  ambíguas da API. Não houve publicação da extensão.

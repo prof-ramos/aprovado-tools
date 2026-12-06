@@ -26,6 +26,13 @@ let activeTimerState = createTimerState();
 let timerTicker = null;
 let restoringTimer = false;
 let savingTimer = false;
+let pendingTimerActions = 0;
+const timerFields = () => [
+  [timerSelectTipo, 'tipoEstudo', 'Teoria', 'change'],
+  [timerInputQuestoes, 'exercicioQuantidade', '', 'input'],
+  [timerInputAcertos, 'exercicioAcerto', '', 'input'],
+  [timerInputAnotacoes, 'anotacoes', '', 'input']
+];
 let timerFeedbackTimeout = null;
 
 // DOM Elements
@@ -150,6 +157,7 @@ function setLoading(isLoading) {
 
 function showDisconnected() {
   currentSnapshot = null;
+  ++timerRestoreSequence;
   restoringTimer = false;
   resetTimerUI();
   syncNote = '';
@@ -310,7 +318,7 @@ pillButtons.forEach(btn => {
 });
 
 btnSync.addEventListener('click', () => {
-  if (!savingTimer) return loadData(true);
+  if (!savingTimer && !pendingTimerActions) return loadData(true);
 });
 
 btnOpenFull.addEventListener('click', async () => {
@@ -447,14 +455,14 @@ function syncTimerUIWithState() {
 
   const isRunning = activeTimerState.status === 'running';
   const isPaused = activeTimerState.status === 'paused';
-  const busy = restoringTimer || savingTimer;
+  const busy = restoringTimer || savingTimer || pendingTimerActions > 0;
   for (const button of [btnTimerStart, btnTimerPause, btnTimerResume, btnTimerSave, btnTimerDiscard]) {
     if (button) button.disabled = busy;
   }
   for (const field of [timerSelectTipo, timerInputQuestoes, timerInputAcertos, timerInputAnotacoes]) {
-    if (field) field.disabled = busy;
+    if (field) field.disabled = restoringTimer || savingTimer;
   }
-  btnSync.disabled = savingTimer;
+  btnSync.disabled = busy;
 
   if (isRunning) {
     timerStatusBadge.textContent = 'Em andamento';
@@ -495,58 +503,116 @@ function syncTimerUIWithState() {
   }
 }
 
-async function persistTimerState(state = activeTimerState) {
-  const key = getTimerStorageKey(state.ownerId);
-  if (!key || !globalThis.chrome?.storage?.local) return;
-  try {
-    await chrome.storage.local.set({ [key]: state });
-  } catch (err) {
-    console.error('Falha ao salvar estado do cronômetro:', err);
+function timerStorage() {
+  return globalThis.chrome?.storage?.local;
+}
+
+async function readStoredTimer(ownerId) {
+  const storage = timerStorage();
+  const key = getTimerStorageKey(ownerId);
+  if (!storage || !key) throw new Error('Armazenamento do cronômetro indisponível.');
+  const stored = (await storage.get([key]))[key];
+  return isTimerOwnedBy(stored, ownerId) ? stored : createTimerState(null, null, ownerId);
+}
+
+function paintTimerState(state) {
+  activeTimerState = state;
+  populateTimerMaterias();
+  for (const [field, key, fallback] of timerFields()) {
+    const value = String(state.details?.[key] ?? fallback);
+    if (field && field.value !== value) field.value = value;
   }
+  syncTimerUIWithState();
 }
 
 function resetTimerUI(ownerId = null) {
-  activeTimerState = createTimerState(null, null, ownerId);
-  if (timerSelectTipo) timerSelectTipo.value = 'Teoria';
-  for (const input of [timerInputQuestoes, timerInputAcertos, timerInputAnotacoes]) {
-    if (input) input.value = '';
-  }
   setTimerFeedback('');
-  populateTimerMaterias();
-  syncTimerUIWithState();
+  paintTimerState(createTimerState(null, null, ownerId));
 }
 
+let timerRestoreSequence = 0;
 async function initTimerUI() {
+  const sequence = ++timerRestoreSequence;
   const userId = currentSnapshot?.user?.Id;
-  if (isTimerOwnedBy(activeTimerState, userId)) {
-    populateTimerMaterias();
+  if (!isTimerOwnedBy(activeTimerState, userId)) resetTimerUI(userId);
+  if (!userId || !timerStorage()) return;
+  restoringTimer = true;
+  syncTimerUIWithState();
+  try {
+    const stored = await readStoredTimer(userId);
+    if (sequence === timerRestoreSequence && isTimerOwnedBy(stored, currentSnapshot?.user?.Id) &&
+        !pendingTimerActions && !savingTimer) {
+      paintTimerState(stored);
+    }
+  } catch (err) {
+    console.error('Falha ao restaurar cronômetro:', err);
+  } finally {
+    if (sequence === timerRestoreSequence) {
+      restoringTimer = false;
+      syncTimerUIWithState();
+    }
+  }
+}
+
+function sameTimerSession(a, b) {
+  return a.status === b.status && a.initialStartTime === b.initialStartTime &&
+    a.startTime === b.startTime && a.accumulatedMs === b.accumulatedMs &&
+    String(a.materia?.Id ?? '') === String(b.materia?.Id ?? '') &&
+    String(a.conteudo?.Id ?? '') === String(b.conteudo?.Id ?? '');
+}
+
+async function changeSharedTimer(expectedStatus, operation, { formEdit = false, saving = false } = {}) {
+  const shown = activeTimerState;
+  const owner = shown.ownerId;
+  if (savingTimer || restoringTimer || (!formEdit && pendingTimerActions) ||
+      shown.status !== expectedStatus || !isTimerOwnedBy(shown, currentSnapshot?.user?.Id)) return;
+
+  const locks = globalThis.navigator?.locks;
+  const key = getTimerStorageKey(owner);
+  if (!locks || !timerStorage() || !key) {
+    setTimerFeedback('O armazenamento compartilhado do cronômetro não está disponível.', 'error');
     return;
   }
 
-  const key = getTimerStorageKey(userId);
-  restoringTimer = Boolean(key && globalThis.chrome?.storage?.local);
-  resetTimerUI(userId);
-  if (!restoringTimer) return;
-
-  const initialState = activeTimerState;
-  let storedState;
-  try {
-    const data = await chrome.storage.local.get([key]);
-    storedState = data[key];
-  } catch (err) {
-    console.error('Falha ao restaurar cronômetro:', err);
-  }
-  // Another account may have been loaded while Chrome was reading storage.
-  if (activeTimerState !== initialState) return;
-  if (isTimerOwnedBy(storedState, userId)) activeTimerState = storedState;
-  restoringTimer = false;
-  populateTimerMaterias();
+  ++pendingTimerActions;
+  if (saving) savingTimer = true;
   syncTimerUIWithState();
-}
+  try {
+    return await locks.request(key, async () => {
+      if (!isTimerOwnedBy(shown, currentSnapshot?.user?.Id)) return;
+      const latest = await readStoredTimer(owner);
+      if (!isTimerOwnedBy(shown, currentSnapshot?.user?.Id)) return;
+      if (!sameTimerSession(shown, latest)) {
+        paintTimerState(latest);
+        setTimerFeedback('Cronômetro atualizado em outro painel. Confira antes de continuar.', '');
+        return;
+      }
 
-function canChangeTimer(status) {
-  return !savingTimer && !restoringTimer && activeTimerState.status === status &&
-    isTimerOwnedBy(activeTimerState, currentSnapshot?.user?.Id);
+      const next = await operation(latest);
+      if (!next) return;
+      await timerStorage().set({ [key]: next });
+      if (isTimerOwnedBy(next, currentSnapshot?.user?.Id)) {
+        // Don't repaint editable fields from earlier keystrokes still queued.
+        if (!formEdit || pendingTimerActions === 1) paintTimerState(next);
+        else activeTimerState = next;
+      }
+      return true;
+    });
+  } catch (err) {
+    console.error('Falha no cronômetro:', err);
+    if (err.status === 401) {
+      await loadData(true);
+      if (isTimerOwnedBy(shown, currentSnapshot?.user?.Id)) {
+        setTimerFeedback('A autenticação mudou. O salvamento foi cancelado.', 'error');
+      }
+    } else if (isTimerOwnedBy(shown, currentSnapshot?.user?.Id)) {
+      setTimerFeedback(`Erro no cronômetro: ${err.message}`, 'error');
+    }
+  } finally {
+    --pendingTimerActions;
+    if (saving) savingTimer = false;
+    syncTimerUIWithState();
+  }
 }
 
 function readTimerSelection() {
@@ -555,104 +621,81 @@ function readTimerSelection() {
   return createTimerState(materia, conteudo, activeTimerState.ownerId);
 }
 
+globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
+  const key = getTimerStorageKey(currentSnapshot?.user?.Id);
+  if (area === 'local' && key && Object.hasOwn(changes, key) && !pendingTimerActions && !savingTimer) {
+    void initTimerUI();
+  }
+});
+
 timerSelectMateria?.addEventListener('change', () => {
-  if (!canChangeTimer('stopped')) return;
-  activeTimerState = createTimerState(getTimerMateria(timerSelectMateria.value), null, activeTimerState.ownerId);
-  populateTimerConteudos(timerSelectMateria.value);
-  persistTimerState();
+  const selection = createTimerState(getTimerMateria(timerSelectMateria.value), null, activeTimerState.ownerId);
+  return changeSharedTimer('stopped', () => selection);
 });
 
 timerSelectConteudo?.addEventListener('change', () => {
-  if (!canChangeTimer('stopped')) return;
-  activeTimerState = readTimerSelection();
-  persistTimerState();
+  const selection = readTimerSelection();
+  return changeSharedTimer('stopped', () => selection);
 });
 
 btnTimerStart?.addEventListener('click', () => {
-  if (!canChangeTimer('stopped')) return;
-  setTimerFeedback('');
   const selection = readTimerSelection();
   if (!selection.materia) {
     setTimerFeedback('Selecione uma matéria antes de iniciar.', 'error');
     return;
   }
-  activeTimerState = startTimer(selection);
-  syncTimerUIWithState();
-  persistTimerState();
+  setTimerFeedback('');
+  return changeSharedTimer('stopped', () => startTimer(selection));
 });
 
 btnTimerPause?.addEventListener('click', () => {
-  if (!canChangeTimer('running')) return;
   setTimerFeedback('');
-  activeTimerState = pauseTimer(activeTimerState);
-  syncTimerUIWithState();
-  persistTimerState();
+  return changeSharedTimer('running', latest => pauseTimer(latest));
 });
 
 btnTimerResume?.addEventListener('click', () => {
-  if (!canChangeTimer('paused')) return;
   setTimerFeedback('');
-  activeTimerState = resumeTimer(activeTimerState);
-  syncTimerUIWithState();
-  persistTimerState();
+  return changeSharedTimer('paused', latest => resumeTimer(latest));
 });
 
-btnTimerDiscard?.addEventListener('click', () => {
-  if (!canChangeTimer('paused')) return;
-  resetTimerUI(activeTimerState.ownerId);
-  persistTimerState();
+btnTimerDiscard?.addEventListener('click', () => changeSharedTimer('paused', latest => {
   setTimerFeedback('Sessão descartada.', '', 3000);
-});
+  return createTimerState(null, null, latest.ownerId);
+}));
+
+for (const [field, key, , event] of timerFields()) {
+  field?.addEventListener(event, () => {
+    const value = field.value;
+    return changeSharedTimer('paused', latest => ({
+      ...latest,
+      details: { ...latest.details, [key]: value }
+    }), { formEdit: true });
+  });
+}
 
 btnTimerSave?.addEventListener('click', async () => {
-  if (!canChangeTimer('paused')) return;
-  const submitted = activeTimerState;
-  if (getElapsedMs(submitted) <= 0) {
-    setTimerFeedback('A duração precisa ser maior que zero.', 'error');
-    return;
-  }
-
-  savingTimer = true;
-  syncTimerUIWithState();
-  setTimerFeedback('Salvando atividade no AprovadoApp...', '');
-
-  try {
-    const options = {
-      tipoEstudo: timerSelectTipo?.value || 'Teoria',
-      exercicioQuantidade: timerInputQuestoes?.value ? Number(timerInputQuestoes.value) : null,
-      exercicioAcerto: timerInputAcertos?.value ? Number(timerInputAcertos.value) : null,
-      anotacoes: timerInputAnotacoes?.value || ''
-    };
-
-    await AprovadoApi.createActivity(buildActivityPayload(submitted, options), submitted.ownerId);
-    if (activeTimerState !== submitted) {
-      await persistTimerState(createTimerState(null, null, submitted.ownerId));
+  const ownerId = activeTimerState.ownerId;
+  const registered = await changeSharedTimer('paused', async latest => {
+    if (getElapsedMs(latest) <= 0) {
+      setTimerFeedback('A duração precisa ser maior que zero.', 'error');
       return;
     }
-
-    resetTimerUI(submitted.ownerId);
-    setTimerFeedback('Atividade salva com sucesso! Sincronizando...', 'success');
-    await persistTimerState();
-
-    // Sincroniza snapshot para refletir a nova sessão nas métricas.
+    setTimerFeedback('Salvando atividade no AprovadoApp...', '');
+    const details = latest.details ?? {};
+    const asNumber = value => value === '' || value == null ? null : Number(value);
+    await AprovadoApi.createActivity(buildActivityPayload(latest, {
+      tipoEstudo: details.tipoEstudo || 'Teoria',
+      exercicioQuantidade: asNumber(details.exercicioQuantidade),
+      exercicioAcerto: asNumber(details.exercicioAcerto),
+      anotacoes: details.anotacoes || ''
+    }), latest.ownerId);
+    return createTimerState(null, null, latest.ownerId);
+  }, { saving: true });
+  if (registered) {
     await loadData(true);
-    if (isTimerOwnedBy(submitted, currentSnapshot?.user?.Id)) {
+    if (isTimerOwnedBy(activeTimerState, ownerId) && isTimerOwnedBy(activeTimerState, currentSnapshot?.user?.Id)) {
       setTimerFeedback('Atividade registrada com sucesso! ✓', 'success', 4000);
     }
-  } catch (err) {
-    console.error('Erro ao salvar atividade:', err);
-    if (activeTimerState !== submitted) return;
-    if (err.status === 401) {
-      await loadData(true);
-      if (currentSnapshot) {
-        setTimerFeedback('A autenticação mudou. O salvamento foi cancelado.', 'error');
-      }
-    } else {
-      setTimerFeedback(`Erro ao salvar: ${err.message}`, 'error');
-    }
-  } finally {
-    savingTimer = false;
-    syncTimerUIWithState();
   }
 });
 
